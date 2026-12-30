@@ -2,6 +2,9 @@ const missingProperty = () => ({ minimum: null, maximum: null, unit: null, condi
 
 const illustrativeRecord = {
   evidenceStatus: "illustrative",
+  origin: "bundled",
+  grade: null,
+  verification: { state: "unverified", reviewer: null, reviewedAt: null, basis: null },
   source: "No verified technical source supplied",
   sourceUrl: null,
   reviewedAt: null,
@@ -21,6 +24,7 @@ const illustrativeRecord = {
 const records = [
   {
     id: "ldpe-film",
+    materialType: "Single-layer film",
     name: "LDPE film",
     composition: "Single-layer low-density polyethylene",
     format: "Flexible film / pouch",
@@ -30,6 +34,7 @@ const records = [
   },
   {
     id: "hdpe-film",
+    materialType: "Single-layer film",
     name: "HDPE film",
     composition: "Single-layer high-density polyethylene",
     format: "Flexible film / bag",
@@ -39,6 +44,7 @@ const records = [
   },
   {
     id: "pet-pe-laminate",
+    materialType: "Laminate",
     name: "PET / PE laminate",
     composition: "Polyester outer web / polyethylene sealant web",
     format: "Flexible laminate / pouch",
@@ -48,6 +54,7 @@ const records = [
   },
   {
     id: "metpet-pe",
+    materialType: "Laminate",
     name: "Metallized PET / PE",
     composition: "Metallized polyester outer web / polyethylene sealant web",
     format: "Flexible high-barrier laminate",
@@ -57,6 +64,7 @@ const records = [
   },
   {
     id: "foil-laminate",
+    materialType: "Laminate",
     name: "Aluminium foil laminate",
     composition: "Foil barrier layer with polymer layers; exact stack unspecified",
     format: "Flexible barrier pouch",
@@ -66,6 +74,7 @@ const records = [
   },
   {
     id: "breathable-produce",
+    materialType: "Ventilated film",
     name: "Breathable produce film",
     composition: "Polyolefin film; perforation or permeability mechanism unspecified",
     format: "Ventilated produce bag / liner",
@@ -75,6 +84,7 @@ const records = [
   },
   {
     id: "biopolymer-film",
+    materialType: "Biopolymer film",
     name: "Biopolymer film (unspecified)",
     composition: "Biopolymer family not specified",
     format: "Flexible film",
@@ -99,7 +109,9 @@ export function getMaterialById(id) {
 
 export function formatPropertyRange(property) {
   if (!property || (property.minimum == null && property.maximum == null && property.value == null)) return "Not supplied";
-  const value = property.value ?? `${property.minimum}–${property.maximum}`;
+  const { minimum, maximum } = property;
+  const range = minimum == null ? `up to ${maximum}` : maximum == null ? `from ${minimum}` : minimum === maximum ? `${minimum}` : `${minimum}–${maximum}`;
+  const value = property.value ?? range;
   return `${value}${property.unit ? ` ${property.unit}` : ""}${property.conditions ? ` · ${property.conditions}` : ""}`;
 }
 

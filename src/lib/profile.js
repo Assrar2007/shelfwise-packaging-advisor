@@ -14,7 +14,7 @@ export function toNumberOrNull(value) {
 export function validateProfile(profile) {
   const errors = {};
   for (const field of REQUIRED_PROFILE_FIELDS) {
-    if (profile[field] === "" || profile[field] === null || profile[field] === undefined) {
+    if (profile[field] === null || profile[field] === undefined || String(profile[field]).trim() === "") {
       errors[field] = "This field is required.";
     }
   }

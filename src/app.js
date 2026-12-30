@@ -1,345 +1,626 @@
-import { materials } from "./data/materials.js";
+import { PAGES, parseRoute } from "./router.js";
+import { buildCatalog, materialToForm, normalizeMaterial, scenarioCatalog, snapshotMaterials, validateMaterial } from "./lib/catalog.js";
+import { buildComparison, whatWouldChange } from "./lib/comparison.js";
+import { normalizeSource, validateSource } from "./lib/evidence.js";
+import { validateProfile } from "./lib/profile.js";
 import { recommend } from "./lib/recommendation.js";
-import { mapGuidance, compareScenarios } from "./lib/scenarios.js";
-import { buildReport, downloadReport } from "./lib/report.js";
-import { isProduceProfile, validateProfile } from "./lib/profile.js";
+import { buildPlanExport, buildReport, downloadReport, downloadText } from "./lib/report.js";
+import { byNewest, cleanIds, createScenario, duplicateScenario, MAX_COMPARED, MIN_COMPARED, normalizeProfile, normalizeScenario } from "./lib/scenario-store.js";
+import { mapGuidance } from "./lib/scenarios.js";
+import { createId, discardUnreadable, exportUnreadable, KEYS, readCollection, writeCollection } from "./lib/storage.js";
+import { planView, selectPlanMaterial, updatePlanItem } from "./lib/validation-plan.js";
+import { askUser } from "./ui/dialog.js";
+import { button, esc } from "./ui/html.js";
+import { compareView } from "./views/compare.js";
+import { evidenceRegion, evidenceView } from "./views/evidence.js";
+import { insightsView } from "./views/insights.js";
+import { libraryBar, materialsRegion, materialsView } from "./views/materials.js";
+import { overviewView } from "./views/overview.js";
+import { plannerView } from "./views/planner.js";
+import { recommendView } from "./views/recommend.js";
+import { scenariosRegion, scenariosView } from "./views/scenarios.js";
 
-const app = document.querySelector("#app");
-const pageLabel = document.querySelector("#page-label");
-const toastRegion = document.querySelector("#toast-region");
-const STORAGE_KEY = "shelfwise-scenarios-v1";
-const navLabels = { dashboard: "Overview", recommend: "New recommendation", materials: "Material library", scenarios: "Scenarios" };
+const $ = (selector) => document.querySelector(selector);
+const app = $("#app");
+const VIEWS = { dashboard: overviewView, recommend: recommendView, materials: materialsView, compare: compareView, scenarios: scenariosView, planner: plannerView, evidence: evidenceView, insights: insightsView };
+const REGIONS = { materials: materialsRegion, scenarios: scenariosRegion, evidence: evidenceRegion };
+const COLLECTIONS = {
+  scenarios: { key: KEYS.scenarios, normalize: normalizeScenario, label: "saved scenarios" },
+  materials: { key: KEYS.materials, normalize: normalizeMaterial, label: "user-entered materials" },
+  sources: { key: KEYS.sources, normalize: normalizeSource, label: "source citations" },
+};
+const SESSION_KEY = "shelfwise-session-v1";
+const emptyFilters = () => ({
+  materials: { query: "", type: "", scope: "", status: "", sort: "name" },
+  scenarios: { query: "", category: "", storage: "", comparison: "", from: "", to: "", sort: "newest" },
+  evidence: { status: "", gap: "", type: "" },
+  planner: { status: "" },
+});
 
-let activeView = "dashboard";
-let formPhase = "edit";
-let currentProfile = null;
-let currentRecommendation = null;
-let compareOpen = false;
-let selectedMaterialIds = [];
+const state = {
+  route: { view: "dashboard", parts: [] },
+  draft: null, // { profile, compareIds: null | [], planMaterialId, editingId }
+  form: { values: {}, errors: {}, editingId: null },
+  materialForm: { key: null, values: {}, errors: {} },
+  sourceForm: { key: null, values: {}, errors: {} },
+  filters: emptyFilters(),
+  libraryPicks: [],
+  looseIds: [],
+  pending: {}, // scenario id -> unsaved comparison ids
+  useLive: new Set(), // "scenario id/material id" pairs that should use the current library record
+};
 
-const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({
-  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-})[character]);
-const selected = (value, expected) => value === expected ? " selected" : "";
-const checked = (values, expected) => values?.includes(expected) ? " checked" : "";
+/* ---------- Persistence ---------- */
 
-function readScenarios() {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-  } catch (error) {
-    notify(`Saved scenarios could not be read: ${error.message}`);
-    return [];
-  }
+// Accessing localStorage itself can throw when the browser blocks site data.
+const local = {
+  getItem: (key) => window.localStorage.getItem(key),
+  setItem: (key, value) => window.localStorage.setItem(key, value),
+  removeItem: (key) => window.localStorage.removeItem(key),
+};
+const read = (name) => readCollection(local, COLLECTIONS[name].key, COLLECTIONS[name].normalize);
+
+function write(name, items) {
+  const result = writeCollection(local, COLLECTIONS[name].key, items, COLLECTIONS[name].normalize);
+  if (!result.ok) notify(`Not saved. Browser storage reported: ${result.error}`, "error");
+  return result.ok;
 }
 
-function writeScenarios(scenarios) {
+function saveSession() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(scenarios));
-    return true;
-  } catch (error) {
-    notify(`Scenario could not be saved: ${error.message}`);
-    return false;
-  }
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ draft: state.draft, looseIds: state.looseIds, libraryPicks: state.libraryPicks }));
+  } catch { /* The draft still works in memory; only refresh recovery is lost. */ }
 }
 
-function notify(message) {
-  toastRegion.textContent = message;
-  toastRegion.classList.add("is-visible");
+function restoreSession() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) || "{}");
+    state.looseIds = cleanIds(saved.looseIds);
+    state.libraryPicks = cleanIds(saved.libraryPicks);
+    if (saved.draft) {
+      const profile = normalizeProfile(saved.draft.profile);
+      state.draft = { profile, compareIds: saved.draft.compareIds ? cleanIds(saved.draft.compareIds) : null, planMaterialId: cleanIds([saved.draft.planMaterialId])[0] ?? null, editingId: cleanIds([saved.draft.editingId])[0] ?? null };
+      state.form = { values: { ...profile }, errors: {}, editingId: state.draft.editingId };
+    }
+  } catch { state.draft = null; }
+}
+
+function updateScenario(id, change) {
+  const scenarios = read("scenarios").items;
+  const index = scenarios.findIndex((scenario) => scenario.id === id);
+  if (index < 0) { notify("That scenario is no longer saved on this device.", "error"); return null; }
+  const changed = change(scenarios[index]);
+  scenarios[index] = { ...changed, updatedAt: changed.updatedAt ?? new Date().toISOString() };
+  return write("scenarios", scenarios) ? scenarios[index] : null;
+}
+
+/* ---------- Working context ---------- */
+
+const defaultIds = (recommendation) => recommendation.results.slice(0, 3).map((entry) => entry.material.id);
+
+function buildWork(key, scenarios, catalog) {
+  if (key === "materials") return { key, name: "Materials only", profile: null, recommendation: null, compareIds: state.looseIds, dirty: false, scenario: null, catalog };
+  if (key === "draft") {
+    if (!state.draft) return null;
+    const recommendation = recommend(state.draft.profile);
+    return { key, name: state.draft.profile.commodity, profile: state.draft.profile, recommendation, compareIds: state.draft.compareIds ?? defaultIds(recommendation), dirty: true, scenario: null, catalog };
+  }
+  const scenario = scenarios.find((item) => item.id === key);
+  if (!scenario) return null;
+  const recommendation = recommend(scenario.profile);
+  const saved = { ...scenario, materialSnapshots: scenario.materialSnapshots.filter((item) => !state.useLive.has(`${key}/${item.id}`)) };
+  return {
+    key, name: scenario.name, profile: scenario.profile, recommendation, scenario,
+    compareIds: state.pending[key] ?? scenario.comparison?.materialIds ?? defaultIds(recommendation),
+    dirty: Boolean(state.pending[key]) || saved.materialSnapshots.length !== scenario.materialSnapshots.length,
+    catalog: scenarioCatalog(catalog, saved),
+  };
+}
+
+function planMaterialFor(work) {
+  if (!work?.profile) return null;
+  const chosen = work.scenario ? work.scenario.plan?.materialId : state.draft?.planMaterialId;
+  const find = (id) => work.catalog.find((material) => material.id === id) ?? null;
+  if (chosen) return find(chosen);
+  return work.compareIds.map(find).find(Boolean) ?? null;
+}
+
+function context() {
+  const collections = { scenarios: read("scenarios"), materials: read("materials"), sources: read("sources") };
+  const scenarios = byNewest(collections.scenarios.items);
+  const catalog = buildCatalog(collections.materials.items);
+  const { view, parts } = state.route;
+  let key = parts[0];
+  if (view === "compare" && !key) key = state.draft ? "draft" : scenarios[0]?.id ?? "materials";
+  if (view === "planner" && !key) key = state.draft ? "draft" : scenarios[0]?.id;
+  let work = ["compare", "planner", "scenarios"].includes(view) && key ? buildWork(key, scenarios, catalog) : null;
+  if (view === "compare" && !work) work = buildWork("materials", scenarios, catalog);
+  if (view === "planner" && work && !work.profile) work = null;
+  return {
+    ...state, collections, scenarios, catalog, userMaterials: collections.materials.items, sources: collections.sources.items,
+    work, planMaterial: planMaterialFor(work), draftWork: state.draft ? buildWork("draft", scenarios, catalog) : null,
+  };
+}
+
+/* ---------- Rendering ---------- */
+
+function notify(message, tone = "info") {
+  const region = $("#toast-region");
+  region.textContent = message;
+  region.dataset.tone = tone;
+  region.classList.add("is-visible");
   window.clearTimeout(notify.timeout);
-  notify.timeout = window.setTimeout(() => toastRegion.classList.remove("is-visible"), 4200);
+  notify.timeout = window.setTimeout(() => region.classList.remove("is-visible"), tone === "error" ? 9000 : 4500);
 }
 
-function setView(view) {
-  activeView = navLabels[view] ? view : "dashboard";
-  if (location.hash !== `#${activeView}`) history.pushState(null, "", `#${activeView}`);
-  pageLabel.textContent = navLabels[activeView];
-  document.querySelectorAll(".nav-link").forEach((link) => {
-    const active = link.dataset.view === activeView;
-    link.classList.toggle("is-active", active);
-    if (active) link.setAttribute("aria-current", "page");
-    else link.removeAttribute("aria-current");
-  });
-  render();
-  window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+function storageBanner(collections) {
+  return Object.entries(collections).map(([name, result]) => {
+    const { label } = COLLECTIONS[name];
+    if (result.status === "unavailable") return name === "scenarios" ? '<div class="banner" role="alert"><div><strong>Browser storage is unavailable</strong><p>You can use the app, but nothing can be saved. Allow site data for this page, then reload.</p></div></div>' : "";
+    if (!result.rejected.length && !result.hasRecovery) return "";
+    const detail = result.status === "corrupt" ? `Your ${label} could not be read because the stored data is damaged.` : result.rejected.length ? `${result.rejected.length} of your ${label} could not be read. The rest are still available.` : `Some unreadable ${label} were set aside when you last saved.`;
+    return `<div class="banner" role="alert"><div><strong>Some saved data needs attention</strong><p>${detail} Nothing has been deleted. Download a copy before removing it.</p></div><div class="row">${button("Download copy", "download-unreadable", { data: { name } })}${button("Remove unreadable data", "discard-unreadable", { data: { name }, tone: "danger-outline" })}</div></div>`;
+  }).join("");
 }
 
-function recentScenarios() {
-  const saved = readScenarios();
-  if (!saved.length) return `<div class="empty-card"><span class="empty-icon">◷</span><div><strong>No saved scenarios yet</strong><p>Save a profile after generating its shortlist to keep it here.</p></div><button class="button button-small" data-action="start">Create first scenario <span aria-hidden="true">→</span></button></div>`;
-  return `<div class="recent-list">${saved.slice(0, 3).map((item, index) => `<button class="recent-item" data-load="${index}"><span class="recent-icon">${escapeHtml(item.profile.commodity.slice(0, 1).toUpperCase())}</span><span class="recent-copy"><strong>${escapeHtml(item.profile.commodity)}</strong><small>${escapeHtml(item.profile.category)} · ${escapeHtml(item.profile.shelfLifeDays)} day target</small></span><span class="recent-arrow" aria-hidden="true">↗</span></button>`).join("")}</div>`;
-}
-
-function dashboard() {
-  return `<section class="hero">
-    <div class="hero-copy"><div class="eyebrow"><span class="eyebrow-line"></span> YOUR PACKAGING DECISION WORKSPACE</div>
-      <h1>Better packaging<br>starts with <em>better questions.</em></h1>
-      <p>Explore material options for your food product, understand the trade-offs, and see exactly what still needs validation.</p>
-      <div class="hero-actions"><button class="button button-primary" data-action="start">Start a recommendation <span aria-hidden="true">→</span></button><button class="button button-text" data-view="materials">Explore materials <span aria-hidden="true">↗</span></button></div>
-      <div class="hero-caption"><span class="tiny-shield" aria-hidden="true">✓</span> Ministry of Food Processing Industries · advisory prototype</div>
-    </div>
-    <div class="hero-art" aria-hidden="true"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="art-leaf leaf-one"></div><div class="art-leaf leaf-two"></div><div class="art-fruit"></div><div class="art-stem"></div><span class="art-note note-one">PRODUCT<br><b>+ PURPOSE</b></span><span class="art-note note-two">MATERIAL<br><b>+ EVIDENCE</b></span><span class="art-index">01 / 04</span></div>
-  </section>
-  <section class="stat-strip" aria-label="Workspace data status"><div><span class="stat-number">07</span><span class="stat-label">illustrative material structures</span></div><div><span class="stat-number">03</span><span class="stat-label">evidence gaps called out</span></div><div><span class="stat-number">0</span><span class="stat-label">verified material datasets</span></div><span class="strip-note"><i></i> Clear about what we don't know</span></section>
-  <section class="dashboard-grid"><div class="section-panel recent-panel"><div class="section-heading"><div><span class="eyebrow">YOUR WORK</span><h2>Recent scenarios</h2></div><button class="button button-text" data-view="scenarios">View scenarios <span aria-hidden="true">→</span></button></div>${recentScenarios()}</div>
-    <div class="section-panel how-panel"><div class="section-heading"><div><span class="eyebrow">A CLEARER PROCESS</span><h2>How Shelfwise works</h2></div><span class="how-number">01—03</span></div><div class="steps"><div class="step"><span>01</span><div><strong>Describe the product</strong><p>Share what you know. Missing measurements stay visible.</p></div></div><div class="step"><span>02</span><div><strong>Compare, don't guess</strong><p>See a ranked shortlist and the reasoning behind it.</p></div></div><div class="step"><span>03</span><div><strong>Validate before use</strong><p>Bring data gaps to a packaging trial or technical review.</p></div></div></div></div>
-  </section>
-  <section class="category-section"><div class="section-heading"><div><span class="eyebrow">START WITH A PRODUCT</span><h2>Common use cases</h2></div><span class="subtle-note">A starting point, not a compatibility claim</span></div><div class="category-grid">
-    <button class="category-card" data-category="Fresh fruit"><span class="category-icon produce-icon">✳</span><strong>Fresh produce</strong><small>Breathability · moisture · MAP questions</small><span class="category-arrow">↗</span></button>
-    <button class="category-card" data-category="Dry staples"><span class="category-icon grain-icon">❋</span><strong>Dry staples</strong><small>Humidity · aroma · handling</small><span class="category-arrow">↗</span></button>
-    <button class="category-card" data-category="Oil-rich foods"><span class="category-icon oil-icon">◌</span><strong>Oil-rich foods</strong><small>Oil contact · light · oxidation factors</small><span class="category-arrow">↗</span></button>
-    <button class="category-card" data-category="Other food"><span class="category-icon other-icon">⌁</span><strong>Other food products</strong><small>Build a profile around your product</small><span class="category-arrow">↗</span></button>
-  </div></section>
-  <div class="evidence-banner"><span class="evidence-icon">i</span><div><strong>Evidence, assumptions, and unknowns—kept separate.</strong><p>The catalog contains only clearly labeled illustrative entries. It has no verified OTR/WVTR, thickness, price, food-contact, or sustainability data. Recommendations are decision-support prompts—not safety, shelf-life, or regulatory conclusions.</p></div><button class="button button-text" data-view="materials">See data status <span aria-hidden="true">→</span></button></div>`;
-}
-
-function inputField({ name, label, unit, value = "", placeholder = "", min, max, step, help, type = "number", required = false, error = "" }) {
-  return `<label class="field${error ? " field-error" : ""}"><span class="field-label">${label}${required ? ' <b aria-hidden="true">*</b>' : ""}${unit ? `<span class="field-unit">${unit}</span>` : ""}</span><input name="${name}" type="${type}" value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}"${min !== undefined ? ` min="${min}"` : ""}${max !== undefined ? ` max="${max}"` : ""}${step ? ` step="${step}"` : ""}${required ? " required" : ""} aria-describedby="${name}-help${error ? ` ${name}-error` : ""}"><span class="field-help" id="${name}-help">${help}</span>${error ? `<span class="field-error-text" id="${name}-error">${escapeHtml(error)}</span>` : ""}</label>`;
-}
-
-function profileForm(errors = {}) {
-  const profile = currentProfile ?? {};
-  const produce = isProduceProfile(profile);
-  return `<section class="page-intro"><div class="eyebrow"><span class="eyebrow-line"></span> NEW DECISION</div><h1>Let's understand<br><em>what you're packaging.</em></h1><p>Start with what you know. Optional measurements can stay blank—we'll make their absence visible.</p></section>
-  <div class="form-layout"><form id="profile-form" novalidate>
-    <section class="form-card"><div class="form-section-heading"><span class="form-step">01</span><div><h2>Product profile</h2><p>Basic product information and measured properties.</p></div><span class="required-note">* Required</span></div>
-      <div class="form-grid">
-        ${inputField({ name: "commodity", label: "Commodity / product name", type: "text", value: profile.commodity, placeholder: "e.g. Alphonso mango", help: "Use the name you use for this product.", required: true, error: errors.commodity })}
-        <label class="field${errors.category ? " field-error" : ""}"><span class="field-label">Product category <b aria-hidden="true">*</b></span><select name="category" required><option value="">Choose a category</option>${["Fresh fruit", "Fresh vegetables", "Fresh-cut produce", "Dry staples", "Oil-rich foods", "Other food"].map((option) => `<option${selected(profile.category, option)}>${option}</option>`).join("")}</select><span class="field-help">Fresh produce shows optional respiration and provisional MAP guidance.</span>${errors.category ? `<span class="field-error-text">${escapeHtml(errors.category)}</span>` : ""}</label>
-        <label class="field${errors.form ? " field-error" : ""}"><span class="field-label">Product form <b aria-hidden="true">*</b></span><select name="form" required><option value="">Choose a product form</option>${["Whole / unprocessed", "Fresh-cut / prepared", "Dried", "Powder / flour", "Liquid / paste", "Cooked / processed", "Other"].map((option) => `<option${selected(profile.form, option)}>${option}</option>`).join("")}</select><span class="field-help">Describe the product as it will be packed.</span>${errors.form ? `<span class="field-error-text">${escapeHtml(errors.form)}</span>` : ""}</label>
-        ${inputField({ name: "moisturePercent", label: "Moisture content", unit: "% wet basis", value: profile.moisturePercent, min: 0, max: 100, step: "any", help: "Optional. Add a measured value if available.", error: errors.moisturePercent })}
-        ${inputField({ name: "fatPercent", label: "Oil / fat content", unit: "%", value: profile.fatPercent, min: 0, max: 100, step: "any", help: "Optional. Used only as a screening factor.", error: errors.fatPercent })}
-        ${inputField({ name: "ph", label: "pH", unit: "pH", value: profile.ph, min: 0, max: 14, step: "any", help: "Optional. No acidity compatibility data is available.", error: errors.ph })}
-        ${produce ? inputField({ name: "respirationRate", label: "Respiration rate", unit: "mg CO₂ / kg·h", value: profile.respirationRate, min: 0, max: 10000, step: "any", help: "Optional measured value. Record temperature and test method separately.", error: errors.respirationRate }) : ""}
-      </div>
-      ${produce ? `<div class="inline-note"><span aria-hidden="true">↗</span><p>Fresh-produce MAP guidance stays provisional. Respiration alone cannot establish an atmosphere or film specification.</p></div>` : ""}
-    </section>
-    <section class="form-card"><div class="form-section-heading"><span class="form-step">02</span><div><h2>Storage &amp; journey</h2><p>Conditions and handling shape the packaging conversation.</p></div></div>
-      <div class="form-grid">
-        ${inputField({ name: "shelfLifeDays", label: "Target shelf life", unit: "days", value: profile.shelfLifeDays, min: 1, max: 730, help: "Your target—not a predicted result.", required: true, error: errors.shelfLifeDays })}
-        ${inputField({ name: "temperatureC", label: "Storage temperature", unit: "°C", value: profile.temperatureC, min: -30, max: 60, step: "any", help: "Enter the intended storage temperature.", required: true, error: errors.temperatureC })}
-        ${inputField({ name: "relativeHumidity", label: "Relative humidity", unit: "% RH", value: profile.relativeHumidity, min: 0, max: 100, step: "any", help: "Enter the expected storage humidity.", required: true, error: errors.relativeHumidity })}
-        <label class="field${errors.transport ? " field-error" : ""}"><span class="field-label">Transport conditions <b aria-hidden="true">*</b></span><select name="transport" required><option value="">Choose conditions</option>${["Gentle", "Standard", "Rough"].map((option) => `<option${selected(profile.transport, option)}>${option}</option>`).join("")}</select><span class="field-help">A qualitative handling description; no drop-test data is available.</span>${errors.transport ? `<span class="field-error-text">${escapeHtml(errors.transport)}</span>` : ""}</label>
-        <label class="field${errors.storage ? " field-error" : ""}"><span class="field-label">Storage type <b aria-hidden="true">*</b></span><select name="storage" required><option value="">Choose storage type</option>${["Ambient", "Refrigerated", "Frozen", "Controlled atmosphere", "Other"].map((option) => `<option${selected(profile.storage, option)}>${option}</option>`).join("")}</select><span class="field-help">This prototype does not certify storage conditions.</span>${errors.storage ? `<span class="field-error-text">${escapeHtml(errors.storage)}</span>` : ""}</label>
-      </div>
-    </section>
-    <section class="form-card"><div class="form-section-heading"><span class="form-step">03</span><div><h2>What matters most?</h2><p>Unverified preferences are flagged—not treated as sourced facts.</p></div><span class="optional-tag">OPTIONAL</span></div>
-      <div class="priority-grid">${[["barrier", "Barrier performance", "Moisture / gas protection"], ["performance", "Handling strength", "Transport resilience"], ["cost", "Lower cost", "No verified prices"], ["recyclability", "Recyclability", "No local evidence"], ["local", "Local availability", "No supplier data"]].map(([id, title, subtitle]) => `<label class="priority-choice"><input type="checkbox" name="priorities" value="${id}"${checked(profile.priorities, id)}><span class="fake-check" aria-hidden="true">✓</span><span><strong>${title}</strong><small>${subtitle}</small></span></label>`).join("")}</div>
-    </section>
-    <div class="form-actions"><button type="button" class="button button-text" data-action="demo-profile">Load explicit demo profile</button><span class="form-action-spacer"></span><button type="submit" class="button button-primary">Review product profile <span aria-hidden="true">→</span></button></div>
-  </form><aside class="form-aside"><div class="aside-sticky"><span class="aside-mark">✳</span><span class="eyebrow">WHAT TO EXPECT</span><h3>A useful shortlist,<br>not a false certainty.</h3><ul><li>Multiple structures, ranked by a transparent demo heuristic</li><li>Missing and unverified data called out before you act</li><li>Trade-offs plus questions to take to a packaging trial</li></ul><div class="aside-warning"><strong>Not food-safety advice</strong><p>Material suitability, shelf life, regulatory status, and safety require qualified review and validation.</p></div></div></aside></div>`;
-}
-
-function profileSummary(profile) {
-  const entries = [
-    ["Product", `${profile.commodity} · ${profile.category} · ${profile.form}`],
-    ["Measured inputs", `Moisture ${profile.moisturePercent || "not supplied"}% · Fat ${profile.fatPercent || "not supplied"}% · pH ${profile.ph || "not supplied"}${isProduceProfile(profile) ? ` · Respiration ${profile.respirationRate || "not supplied"} mg CO₂ / kg·h` : ""}`],
-    ["Storage", `${profile.shelfLifeDays} day target · ${profile.temperatureC} °C · ${profile.relativeHumidity}% RH · ${profile.storage}`],
-    ["Transport", profile.transport],
-  ];
-  return `<div class="profile-summary">${entries.map(([label, value]) => `<div><span>${label}</span><strong>${escapeHtml(value)}</strong></div>`).join("")}</div>`;
-}
-
-function reviewPanel() {
-  const validation = validateProfile(currentProfile);
-  if (!validation.valid) return profileForm(validation.errors);
-  return `<section class="page-intro"><div class="eyebrow"><span class="eyebrow-line"></span> CHECK BEFORE RANKING</div><h1>Your product,<br><em>as we understood it.</em></h1><p>Review each entered condition. The app will not fill in missing measurements on your behalf.</p></section><section class="review-card"><div class="section-heading"><div><span class="eyebrow">PROFILE REVIEW</span><h2>${escapeHtml(currentProfile.commodity)}</h2></div><button class="button button-text" data-action="edit-profile">Edit profile</button></div>${profileSummary(currentProfile)}<div class="review-caveat"><span>!</span><div><strong>Illustrative shortlist only</strong><p>None of the catalog’s technical properties are verified. Missing inputs are recorded as gaps, not inferred measurements.</p></div></div><div class="form-actions"><button class="button button-text" data-action="edit-profile">← Back to inputs</button><button class="button button-primary" data-action="generate">Generate explainable shortlist <span aria-hidden="true">→</span></button></div></section>`;
-}
-
-function meter(level) {
-  return `<span class="level-pill level-${escapeHtml(level)}">${escapeHtml(level)} <small>demo tendency</small></span>`;
-}
-
-function recommendationCard(entry, index) {
-  const { material, score, reasons, tradeoffs } = entry;
-  return `<article class="recommendation-card"><div class="rec-card-top"><span class="rank-badge">0${index + 1}</span><span class="evidence-chip">ILLUSTRATIVE · UNVERIFIED</span><label class="compare-check"><input type="checkbox" name="compare-material" value="${material.id}"${selectedMaterialIds.includes(material.id) ? " checked" : ""} aria-label="Include ${escapeHtml(material.name)} in comparison"><span>Compare</span></label></div><h3>${escapeHtml(material.name)}</h3><p class="material-composition">${escapeHtml(material.composition)}</p><div class="rec-score"><span class="score-number">${score}</span><span><strong>heuristic points</strong><small>relative, not validated performance</small></span><div class="score-track" aria-label="Illustrative heuristic score ${score}"><i style="width:${entry.scorePercent}%"></i></div></div>
-      <div class="reason-block"><strong>Why it appears</strong>${reasons.length ? `<ul>${reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul>` : `<p>Limited profile evidence; no strong demo match identified.</p>`}</div>
-      <div class="tradeoff-block"><strong>Trade-offs &amp; unknowns</strong><ul>${tradeoffs.map((tradeoff) => `<li>${escapeHtml(tradeoff)}</li>`).join("")}</ul></div>
-      <div class="spec-grid"><div><span>Thickness</span><strong>Not supplied</strong></div><div><span>OTR</span><strong>Not supplied</strong><small>test conditions absent</small></div><div><span>WVTR</span><strong>Not supplied</strong><small>test conditions absent</small></div><div><span>Sealability</span><strong>Not verified</strong></div><div><span>Mechanical tests</span><strong>Not supplied</strong></div><div><span>Food contact</span><strong>Not verified</strong></div></div>
-      <details class="details-toggle"><summary>View illustrative demo tendencies &amp; evidence</summary><div class="detail-content"><div class="tendency-list">${Object.entries(material.demoTraits).map(([key, value]) => `<div><span>${escapeHtml(key.replace(/([A-Z])/g, " $1").toLowerCase())}</span>${meter(value)}</div>`).join("")}</div><p><strong>Source:</strong> ${escapeHtml(material.source)} · <strong>Review date:</strong> not reviewed</p><p>Demo tendencies are made-up prototype inputs, not measured material data or supplier claims. Obtain grade- and structure-specific technical data.</p></div></details>
-    </article>`;
-}
-
-function comparisonTable(selectedIds) {
-  const entries = currentRecommendation.results.filter((entry) => selectedIds.includes(entry.material.id));
-  if (entries.length < 3) return `<div class="inline-note"><span aria-hidden="true">!</span><p>Select at least three options for a meaningful side-by-side comparison. ${entries.length} selected.</p></div>`;
-  const rows = [
-    ["Composition", (item) => item.material.composition],
-    ["Illustrative heuristic points", (item) => `${item.score} (not validated)`],
-    ["Thickness", () => "Not supplied"],
-    ["OTR", () => "Not supplied · no conditions"],
-    ["WVTR", () => "Not supplied · no conditions"],
-    ["Sealability / mechanical data", () => "Not supplied / not verified"],
-    ["Source / reviewed", (item) => `${item.material.source} · not reviewed`],
-    ["Food-contact status", (item) => item.material.foodContact.status],
-    ["Cost / sustainability", () => "Not supplied / not substantiated"],
-    ["Main trade-off", (item) => item.tradeoffs[0] ?? "Trial required"],
-  ];
-  return `<div class="comparison-wrap"><table class="comparison-table"><thead><tr><th scope="col">Compare</th>${entries.map((entry, index) => `<th scope="col"><span class="rank-badge">0${index + 1}</span>${escapeHtml(entry.material.name)}</th>`).join("")}</tr></thead><tbody>${rows.map(([label, getter]) => `<tr><th scope="row">${escapeHtml(label)}</th>${entries.map((entry) => `<td>${escapeHtml(getter(entry))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
-}
-
-function resultsView() {
-  if (!currentRecommendation) return `<section class="page-intro"><div class="eyebrow"><span class="eyebrow-line"></span> YOUR SHORTLIST</div><h1>Start with a<br><em>product profile.</em></h1><p>Every ranked option begins with the information you enter.</p><button class="button button-primary" data-action="start">Build a product profile <span aria-hidden="true">→</span></button></section>`;
-  const recommendation = currentRecommendation;
-  const produce = isProduceProfile(currentProfile);
-  const map = mapGuidance(currentProfile, recommendation);
-  const selectedIds = selectedMaterialIds;
-  return `<section class="results-heading"><div><div class="eyebrow"><span class="eyebrow-line"></span> ILLUSTRATIVE DECISION SUPPORT · ${escapeHtml(currentProfile.commodity).toUpperCase()}</div><h1>A shortlist to<br><em>start a conversation.</em></h1><p>Ranked by a transparent demo heuristic. Nothing here is certified, supplier-verified, or trial-tested.</p></div><div class="results-heading-actions"><button class="button button-outline" data-action="edit-profile">Edit inputs</button><button class="button button-primary" data-action="save">Save scenario <span aria-hidden="true">↓</span></button></div></section>
-    <div class="warning-stack">${recommendation.warnings.map((warning) => `<div class="warning-row"><span aria-hidden="true">!</span><p>${escapeHtml(warning)}</p></div>`).join("")}</div>
-    ${produce ? `<section class="map-panel"><div class="map-icon" aria-hidden="true">⌁</div><div><span class="eyebrow">FRESH PRODUCE · PROVISIONAL MAP GUIDANCE</span><h2>No gas range or film specification shown</h2><p>${escapeHtml(map.message)}</p><div class="map-factors">${map.factors.map((factor) => `<span>${escapeHtml(factor)}</span>`).join("")}</div></div><span class="map-status">TRIAL REQUIRED</span></section>` : ""}
-    <div class="section-heading result-list-heading"><div><span class="eyebrow">RANKED OPTIONS</span><h2>Compare the trade-offs</h2></div><span class="subtle-note">${recommendation.results.length} illustrative candidates · no measured properties</span></div>
-    <div class="recommendation-list">${recommendation.results.map(recommendationCard).join("")}</div>
-    <section class="compare-section"><div class="section-heading"><div><span class="eyebrow">SIDE BY SIDE</span><h2>Three options, one clearer view</h2><p>Pick three or more options above. Unsupported fields remain explicitly blank.</p></div><button class="button button-outline" data-action="compare">Compare selected</button></div>${compareOpen ? comparisonTable(selectedIds) : ""}</section>
-    <section class="export-panel"><div><span class="eyebrow">TAKE IT WITH YOU</span><h2>Share the assumptions, too.</h2><p>Export the profile, ranking, evidence status, missing inputs, and validation requirements.</p></div><div class="export-actions"><button class="button button-outline" data-action="export-json">Download JSON</button><button class="button button-primary" data-action="export-html">Print-ready report <span aria-hidden="true">↗</span></button><button class="button button-text" data-action="print">Print</button></div></section>
-    <div class="final-advisory"><span aria-hidden="true">✳</span><p><strong>Before any commercial specification:</strong> Obtain supplier data for the exact grade and finished structure; verify food-contact and applicable regulatory requirements; run packaging trials under representative product, storage, transport, and seal conditions; and consult qualified packaging and food-safety experts.</p></div>`;
-}
-
-function materialsView() {
-  return `<section class="page-intro materials-intro"><div class="eyebrow"><span class="eyebrow-line"></span> MATERIAL LIBRARY</div><h1>Know what's known.<br><em>And what isn't.</em></h1><p>A small demonstration catalog—designed for verified supplier or public data to replace its explicit placeholders.</p></section>
-    <div class="catalog-status"><span class="catalog-status-icon">!</span><div><strong>0 verified technical sources · 0 reviewed records</strong><p>Every entry below is illustrative. No numeric thickness, OTR, WVTR, price, food-contact, or end-of-life claims are supplied.</p></div><span class="evidence-chip">DEMO DATA</span></div>
-    <div class="catalog-list">${materials.map((material, index) => `<article class="catalog-card"><div class="catalog-index">0${index + 1}</div><div class="catalog-main"><div class="catalog-title-row"><h2>${escapeHtml(material.name)}</h2><span class="evidence-chip">ILLUSTRATIVE</span></div><p>${escapeHtml(material.composition)}</p><span class="catalog-format">${escapeHtml(material.format)}</span><div class="catalog-detail-grid"><div><span>Thickness</span><strong>Not supplied</strong></div><div><span>OTR / WVTR</span><strong>Not supplied · no test conditions</strong></div><div><span>Seal / mechanical source</span><strong>Not supplied</strong></div><div><span>Source &amp; reviewed</span><strong>${escapeHtml(material.source)} · not reviewed</strong></div><div><span>Food contact</span><strong>Not verified</strong></div><div><span>Cost / region</span><strong>Not supplied</strong></div><div><span>End-of-life evidence</span><strong>None provided</strong></div></div><div class="catalog-tradeoff">${escapeHtml(material.tradeoffs[0])}</div><details class="details-toggle"><summary>Open prototype tendencies (not properties)</summary><div class="tendency-list">${Object.entries(material.demoTraits).map(([key, value]) => `<div><span>${escapeHtml(key.replace(/([A-Z])/g, " $1").toLowerCase())}</span>${meter(value)}</div>`).join("")}</div><p class="field-help">These qualitative demo tendencies exist only to make the scoring flow testable. Replace them with cited technical data before real use.</p></details></div></article>`).join("")}</div>
-    <section class="data-model-note"><span class="eyebrow">DATA MODEL</span><h2>Ready for evidence, not filled with guesses.</h2><p>Each record carries composition, intended demo scope, a source and review date, confidence status, thickness/property slots with units and test-condition slots, food-contact evidence, and substantiated end-of-life claims. Missing values stay missing.</p><code>source · sourceUrl · reviewedAt · thickness · OTR · WVTR · foodContact · sustainability</code></section>`;
-}
-
-function scenariosView() {
-  const saved = readScenarios();
-  const profile = currentProfile ?? saved[0]?.profile ?? null;
-  if (!profile) return `<section class="page-intro"><div class="eyebrow"><span class="eyebrow-line"></span> SCENARIO WORKSPACE</div><h1>Compare changed<br><em>assumptions—not futures.</em></h1><p>No labeled shelf-life dataset is available. This workspace compares transparent heuristic rankings across entered assumptions; it does not predict days or spoilage.</p><button class="button button-primary" data-action="demo-profile">Load explicit demo profile <span aria-hidden="true">→</span></button></section>`;
-  const scenarios = compareScenarios(profile);
-  return `<section class="page-intro"><div class="eyebrow"><span class="eyebrow-line"></span> SCENARIO WORKSPACE</div><h1>What if conditions<br><em>were different?</em></h1><p>${escapeHtml(profile.commodity)} · these changes compare qualitative shortlist ordering only, never shelf-life duration or safety.</p></section>
-    <div class="scenario-notice"><span>!</span><p><strong>No validated shelf-life dataset is available.</strong> The comparison below is not a prediction, preservation estimate, or spoilage model. All candidates and scores remain illustrative. Temperature and spoilage are not modeled because verified performance data is unavailable.</p></div>
-    <div class="scenario-grid">${scenarios.scenarios.map((scenario) => `<article class="scenario-card"><span class="scenario-number">${scenario.id === "baseline" ? "01" : scenario.id === "warmer" ? "02" : "03"}</span><h2>${escapeHtml(scenario.label)}</h2><p>${escapeHtml(scenario.description)}</p><div class="scenario-ranks">${scenario.result.results.slice(0, 3).map((entry, index) => `<div><span>0${index + 1}</span><strong>${escapeHtml(entry.material.name)}</strong><small>${entry.score} heuristic points</small></div>`).join("")}</div><span class="evidence-chip">NOT A PREDICTION</span></article>`).join("")}</div>
-    ${isProduceProfile(profile) ? `<section class="map-panel scenario-map"><div class="map-icon" aria-hidden="true">⌁</div><div><span class="eyebrow">PRODUCE MAP</span><h2>No optimized or safe atmosphere inferred</h2><p>A gas balance depends on validated respiration, cultivar, maturity, package mass and size, film area/permeability, temperature, and seal conditions.</p></div><span class="map-status">TRIAL REQUIRED</span></section>` : ""}
-    <section class="section-panel saved-panel"><div class="section-heading"><div><span class="eyebrow">YOUR WORK</span><h2>Saved profiles</h2></div><button class="button button-primary" data-action="start">Create another</button></div>${saved.length ? recentScenarios() : `<div class="empty-card"><span class="empty-icon">◷</span><div><strong>Nothing saved yet</strong><p>Generate a shortlist and save its inputs and assumptions.</p></div></div>`}</section>`;
+function subLabel(ctx) {
+  const { view, parts } = ctx.route;
+  if (!parts.length) return "";
+  if (view === "recommend") return { review: "Review", results: "Shortlist" }[parts[0]] ?? "";
+  if (view === "materials") return parts[0] === "new" ? "Add material" : parts[0] === "edit" ? "Edit material" : ctx.catalog.find((item) => item.id === parts[0])?.name ?? "Not found";
+  if (view === "evidence") return parts[0] !== "source" ? "" : parts[1] === "edit" ? "Edit source" : "Add source";
+  return ctx.work?.name ?? (view === "scenarios" ? "Not found" : "");
 }
 
 function render() {
-  if (activeView === "dashboard") app.innerHTML = dashboard();
-  else if (activeView === "recommend") app.innerHTML = formPhase === "review" ? reviewPanel() : currentRecommendation ? resultsView() : profileForm();
-  else if (activeView === "materials") app.innerHTML = materialsView();
-  else app.innerHTML = scenariosView();
+  const ctx = context();
+  // Keep keyboard focus and caret in place when a control causes its own page to re-render.
+  const active = app.contains(document.activeElement) ? document.activeElement : null;
+  const focus = active?.id ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
+  let html;
+  try {
+    html = VIEWS[ctx.route.view](ctx);
+  } catch (error) {
+    console.error(error);
+    html = `<h1 tabindex="-1">This page could not be shown</h1><p>Your saved data has not been changed. Reload the page, or go back to the overview.</p><p class="muted">${esc(error.message)}</p>`;
+  }
+  $("#storage-banner").innerHTML = storageBanner(ctx.collections);
+  app.innerHTML = html;
+  if (focus) {
+    const target = document.getElementById(focus.id);
+    target?.focus({ preventScroll: true });
+    try { if (focus.start != null) target?.setSelectionRange(focus.start, focus.end); } catch { /* Not a text control. */ }
+  }
+  const page = PAGES[ctx.route.view];
+  const sub = subLabel(ctx);
+  $("#breadcrumb").innerHTML = `<li><a href="#dashboard">Workspace</a></li>${sub ? `<li><a href="#${ctx.route.view}">${esc(page)}</a></li><li aria-current="page">${esc(sub)}</li>` : `<li aria-current="page">${esc(page)}</li>`}`;
+  document.title = `${sub ? `${sub} · ` : ""}${page} — Shelfwise`;
+  for (const item of document.querySelectorAll(".nav-link")) {
+    if (item.dataset.page === ctx.route.view) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  }
 }
 
-function demoProfile(category = "Fresh fruit") {
-  currentProfile = {
-    commodity: category === "Dry staples" ? "Demo millet grain" : category === "Oil-rich foods" ? "Demo roasted groundnut" : "Demo mango",
-    category,
-    form: category === "Fresh fruit" ? "Whole / unprocessed" : category === "Dry staples" ? "Dried" : "Other",
-    moisturePercent: "",
-    fatPercent: "",
-    ph: "",
-    respirationRate: category === "Fresh fruit" ? "24" : "",
-    shelfLifeDays: "10",
-    temperatureC: "12",
-    relativeHumidity: "85",
-    transport: "Standard",
-    storage: "Refrigerated",
-    priorities: ["barrier", "performance"],
-  };
-  currentRecommendation = null;
-  selectedMaterialIds = [];
-  compareOpen = false;
-  formPhase = "edit";
-  setView("recommend");
+function setMenu(open) {
+  document.body.classList.toggle("menu-open", open);
+  $("#menu-toggle").setAttribute("aria-expanded", String(open));
+  if (open) $(".nav-link")?.focus();
 }
 
-function submitProfile(form) {
-  const data = new FormData(form);
-  const next = Object.fromEntries(data.entries());
-  next.priorities = data.getAll("priorities");
-  for (const field of ["moisturePercent", "fatPercent", "ph", "respirationRate"]) {
-    if (next[field] === "") next[field] = null;
+// Load the right values into a form when its route opens; keep typed values while it stays open.
+function prepareForms(route) {
+  const hash = `${route.view}/${route.parts.join("/")}`;
+  if (route.view === "materials" && ["new", "edit"].includes(route.parts[0])) {
+    if (state.materialForm.key !== hash) {
+      const existing = read("materials").items.find((item) => item.id === route.parts[1]);
+      state.materialForm = { key: hash, values: existing ? materialToForm(existing) : { scope: [] }, errors: {} };
+    }
+  } else state.materialForm = { key: null, values: {}, errors: {} };
+  if (route.view === "evidence" && route.parts[0] === "source") {
+    if (state.sourceForm.key !== hash) {
+      const existing = route.parts[1] === "edit" ? read("sources").items.find((item) => item.id === route.parts[2]) : null;
+      state.sourceForm = { key: hash, values: existing ?? { materialId: route.parts[1] === "new" ? route.parts[2] : "", covers: [] }, errors: {} };
+    }
+  } else state.sourceForm = { key: null, values: {}, errors: {} };
+}
+
+function onRoute(initial = false) {
+  const route = parseRoute(location.hash);
+  if (!route.known) history.replaceState(null, "", "#dashboard");
+  if (route.view === "recommend" && route.parts[0] === "review" && !validateProfile(state.form.values).valid) {
+    history.replaceState(null, "", "#recommend");
+    route.parts = [];
   }
-  const validation = validateProfile(next);
-  currentProfile = next;
-  currentRecommendation = null;
-  if (!validation.valid) {
-    app.innerHTML = profileForm(validation.errors);
-    notify("Please correct the highlighted fields before reviewing your profile.");
-    return;
-  }
-  formPhase = "review";
+  if (route.view !== state.route.view) state.filters.planner.status = "";
+  state.route = route;
+  prepareForms(route);
+  setMenu(false);
+  if ($("#toast-region").dataset.tone === "error") $("#toast-region").classList.remove("is-visible");
   render();
-  document.querySelector(".review-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (!initial) {
+    window.scrollTo(0, 0);
+    app.querySelector("h1")?.focus({ preventScroll: true });
+  }
 }
 
-function handleClick(event) {
-  const viewLink = event.target.closest("[data-view]");
-  if (viewLink) {
-    event.preventDefault();
-    setView(viewLink.dataset.view);
-    return;
+function go(hash) {
+  if (location.hash === hash) onRoute();
+  else location.hash = hash;
+}
+
+/* ---------- Workflows ---------- */
+
+const EXAMPLES = {
+  "Fresh fruit": { commodity: "Example mango", form: "Whole / unprocessed", respirationRate: "24", shelfLifeDays: "10", temperatureC: "12", relativeHumidity: "85", storage: "Refrigerated" },
+  "Fresh vegetables": { commodity: "Example okra", form: "Whole / unprocessed", shelfLifeDays: "7", temperatureC: "10", relativeHumidity: "90", storage: "Refrigerated" },
+  "Fresh-cut produce": { commodity: "Example cut papaya", form: "Fresh-cut / prepared", shelfLifeDays: "4", temperatureC: "5", relativeHumidity: "90", storage: "Refrigerated" },
+  "Dry staples": { commodity: "Example millet grain", form: "Dried", shelfLifeDays: "90", temperatureC: "28", relativeHumidity: "65", storage: "Ambient" },
+  "Oil-rich foods": { commodity: "Example roasted groundnut", form: "Cooked / processed", shelfLifeDays: "60", temperatureC: "28", relativeHumidity: "65", storage: "Ambient" },
+  "Other food": { commodity: "Example food product", form: "Other", shelfLifeDays: "30", temperatureC: "25", relativeHumidity: "60", storage: "Ambient" },
+};
+
+const openForm = (values = {}, editingId = null) => {
+  state.form = { values, errors: {}, editingId };
+  go("#recommend");
+};
+
+function comparisonRecord(ids, origin) {
+  return ids.length ? { materialIds: ids, origin, savedAt: new Date().toISOString() } : null;
+}
+
+// Saves the current recommendation as a scenario. Returns its id, or null if cancelled or not saved.
+async function saveDraft({ overwrite = false, chosen = false, startPlan = false } = {}) {
+  const work = context().draftWork;
+  if (!work) return null;
+  const { profile, compareIds, editingId, planMaterialId } = state.draft;
+  const comparison = comparisonRecord(work.compareIds, chosen || compareIds ? "user" : "default");
+  const planId = startPlan ? planMaterialFor(work)?.id : planMaterialId;
+  const snapshots = snapshotMaterials([...work.compareIds, planId], work.catalog);
+  let id;
+  if (overwrite && editingId) {
+    const saved = updateScenario(editingId, (scenario) => ({
+      ...scenario, profile, updatedAt: null,
+      comparison: chosen || compareIds ? comparison : scenario.comparison,
+      plan: planId ? selectPlanMaterial(scenario.plan, planId) : scenario.plan,
+      materialSnapshots: [...scenario.materialSnapshots.filter((old) => !snapshots.some((item) => item.id === old.id)), ...snapshots],
+    }));
+    if (!saved) return null;
+    id = saved.id;
+  } else {
+    const name = await askUser({ title: "Save scenario", message: "Saved in this browser only.", confirmLabel: "Save", input: { label: "Scenario name", value: profile.commodity } });
+    if (!name) return null;
+    const scenario = createScenario({ name, profile, comparison, materialSnapshots: snapshots, plan: planId ? selectPlanMaterial(null, planId) : null });
+    if (!write("scenarios", [scenario, ...read("scenarios").items])) return null;
+    id = scenario.id;
   }
-  const categoryButton = event.target.closest("[data-category]");
-  if (categoryButton) {
-    demoProfile(categoryButton.dataset.category);
-    return;
-  }
-  const loadButton = event.target.closest("[data-load]");
-  if (loadButton) {
-    const item = readScenarios()[Number(loadButton.dataset.load)];
-    if (item) {
-      currentProfile = item.profile;
-      currentRecommendation = recommend(currentProfile);
-      selectedMaterialIds = currentRecommendation.results.slice(0, 3).map((entry) => entry.material.id);
-      formPhase = "results";
-      compareOpen = false;
-      setView("recommend");
-    } else notify("That saved scenario is no longer available.");
-    return;
-  }
-  const action = event.target.closest("[data-action]")?.dataset.action;
-  if (!action) return;
-  if (action === "start") { currentProfile = null; currentRecommendation = null; selectedMaterialIds = []; formPhase = "edit"; compareOpen = false; setView("recommend"); }
-  if (action === "demo-profile") demoProfile(currentProfile?.category || "Fresh fruit");
-  if (action === "edit-profile") { formPhase = "edit"; currentRecommendation = null; render(); }
-  if (action === "generate") {
-    currentRecommendation = recommend(currentProfile);
-    selectedMaterialIds = currentRecommendation.results.slice(0, 3).map((entry) => entry.material.id);
-    formPhase = "results";
-    compareOpen = false;
+  delete state.pending[id];
+  state.draft = null;
+  state.form = { values: {}, errors: {}, editingId: null };
+  saveSession();
+  notify("Scenario saved on this device.");
+  return id;
+}
+
+function setCompared(work, ids) {
+  if (work.key === "materials") state.looseIds = ids;
+  else if (work.key === "draft") state.draft.compareIds = ids;
+  else state.pending[work.key] = ids;
+  saveSession();
+  render();
+}
+
+function reportFor(key) {
+  const ctx = context();
+  const work = buildWork(key, ctx.scenarios, ctx.catalog);
+  if (!work?.profile) throw new Error("That scenario is no longer available.");
+  const planMaterial = planMaterialFor(work);
+  const ids = work.compareIds;
+  return buildReport(work.profile, work.recommendation, mapGuidance(work.profile, work.recommendation), ids, {
+    scenario: work.scenario, sources: ctx.sources,
+    comparison: buildComparison(work.profile, ids, work.catalog, ctx.sources),
+    wouldChange: ids.length >= MIN_COMPARED ? whatWouldChange(work.profile, ids, work.catalog) : null,
+    plan: planMaterial ? planView(work.profile, planMaterial, work.scenario?.plan, ctx.sources) : null, planMaterial,
+  });
+}
+
+function exportSafely(build, format, name) {
+  try {
+    downloadReport(build(), format, name);
+    notify("Download started.");
+  } catch (error) { notify(`Could not export: ${error.message}`, "error"); }
+}
+
+function planItem(itemId, change) {
+  const ctx = context();
+  const { work, planMaterial } = ctx;
+  if (!work?.scenario || !planMaterial) return null;
+  const item = planView(work.profile, planMaterial, work.scenario.plan, ctx.sources).items.find((entry) => entry.id === itemId);
+  if (!item) return null;
+  return updateScenario(work.key, (scenario) => {
+    const plan = updatePlanItem(scenario.plan, planMaterial.id, item, change);
+    return withPlan(scenario, plan, planMaterial.id, work.catalog);
+  });
+}
+
+function withPlan(scenario, plan, materialId, catalog) {
+  const added = snapshotMaterials([materialId], catalog).filter((item) => !scenario.materialSnapshots.some((old) => old.id === item.id));
+  return { ...scenario, plan, updatedAt: plan.updatedAt, materialSnapshots: [...scenario.materialSnapshots, ...added] };
+}
+
+const ACTIONS = {
+  start: () => openForm(),
+  "demo-profile": ({ category }) => openForm({ priorities: ["barrier", "performance"], transport: "Standard", category, ...(EXAMPLES[category] ?? EXAMPLES["Other food"]) }, state.route.view === "recommend" ? state.form.editingId : null),
+  generate() {
+    const { values, editingId } = state.form;
+    if (!validateProfile(values).valid) return go("#recommend");
+    const previous = editingId ? read("scenarios").items.find((scenario) => scenario.id === editingId) : null;
+    state.draft = { profile: normalizeProfile(values), compareIds: previous?.comparison?.origin === "user" ? previous.comparison.materialIds : null, planMaterialId: null, editingId: previous?.id ?? null };
+    saveSession();
+    go("#recommend/results");
+  },
+  "focus-field": ({ target }) => document.getElementById(target)?.focus(),
+  "open-compare-draft": () => go("#compare/draft"),
+  async "save-draft"() { const id = await saveDraft(); if (id) go(`#scenarios/${id}`); },
+  async "save-draft-over"() { const id = await saveDraft({ overwrite: true }); if (id) go(`#scenarios/${id}`); },
+  async "save-draft-plan"() { const id = await saveDraft({ startPlan: true }); if (id) go(`#planner/${id}`); },
+  "export-report": ({ format, key }) => exportSafely(() => reportFor(key), format, "shelfwise-report"),
+  "export-plan": ({ format }) => exportSafely(() => {
+    const ctx = context();
+    return buildPlanExport(ctx.work.profile, ctx.planMaterial, planView(ctx.work.profile, ctx.planMaterial, ctx.work.scenario?.plan, ctx.sources), ctx.work.scenario, ctx.sources);
+  }, format, "shelfwise-validation-plan"),
+  print: () => window.print(),
+
+  "clear-filters": ({ page }) => { state.filters[page] = emptyFilters()[page]; render(); },
+  "filter-plan": ({ status }) => { state.filters.planner.status = status; render(); },
+  "clear-picks": () => { state.libraryPicks = []; saveSession(); render(); },
+  "compare-picks": () => { state.looseIds = [...state.libraryPicks]; state.libraryPicks = []; saveSession(); go("#compare/materials"); },
+  "add-to-compare": ({ id }) => {
+    if (state.libraryPicks.includes(id)) notify("Already selected. Choose another material, then open Compare lab.");
+    else if (state.libraryPicks.length >= MAX_COMPARED) return notify(`You can compare up to ${MAX_COMPARED} materials. Clear one in the library first.`, "error");
+    else { state.libraryPicks.push(id); saveSession(); notify("Added. Select at least two materials, then open Compare lab."); }
+    go("#materials");
+  },
+
+  "remove-compared": ({ id }) => { const { work } = context(); setCompared(work, work.compareIds.filter((item) => item !== id)); },
+  "revert-comparison": () => { const { work } = context(); delete state.pending[work.key]; state.useLive.clear(); render(); },
+  "use-live-material": ({ id }) => { const { work } = context(); state.useLive.add(`${work.key}/${id}`); render(); },
+  async "save-comparison"() {
+    const { work } = context();
+    if (work.key === "draft") {
+      const id = await saveDraft({ chosen: true, overwrite: Boolean(state.draft.editingId) });
+      if (id) go(`#compare/${id}`);
+      return;
+    }
+    const ids = work.compareIds;
+    const saved = updateScenario(work.key, (scenario) => {
+      const comparison = comparisonRecord(ids, "user");
+      const snapshots = snapshotMaterials([...ids, scenario.plan?.materialId], work.catalog);
+      return { ...scenario, comparison, updatedAt: comparison.savedAt, materialSnapshots: snapshots };
+    });
+    if (!saved) return;
+    delete state.pending[work.key];
+    state.useLive.clear();
+    notify("Comparison saved with this scenario.");
     render();
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-  if (action === "compare") { compareOpen = true; render(); document.querySelector(".comparison-wrap, .inline-note")?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }
-  if (action === "save" && currentProfile && currentRecommendation) {
-    const scenarios = readScenarios();
-    scenarios.unshift({ profile: currentProfile, savedAt: new Date().toISOString() });
-    if (writeScenarios(scenarios.slice(0, 20))) { notify("Scenario saved on this device."); render(); }
-  }
-  if ((action === "export-json" || action === "export-html") && currentProfile && currentRecommendation) {
-    try {
-      downloadReport(buildReport(currentProfile, currentRecommendation, mapGuidance(currentProfile, currentRecommendation), selectedMaterialIds), action === "export-json" ? "json" : "html");
-      notify("Report download started.");
-    } catch (error) { notify(`Report could not be exported: ${error.message}`); }
-  }
-  if (action === "print") window.print();
+  },
+  "plan-material": ({ id }) => {
+    const { work } = context();
+    if (selectPlan(work, id)) go(`#planner/${work.key}`);
+  },
+
+  "edit-scenario": ({ id }) => {
+    const scenario = read("scenarios").items.find((item) => item.id === id);
+    if (scenario) openForm({ ...scenario.profile }, id);
+  },
+  async "rename-scenario"({ id }) {
+    const scenario = read("scenarios").items.find((item) => item.id === id);
+    const name = scenario && await askUser({ title: "Rename scenario", message: "The product profile does not change.", confirmLabel: "Rename", input: { label: "Scenario name", value: scenario.name } });
+    if (name && updateScenario(id, (item) => ({ ...item, name, updatedAt: null }))) { notify("Scenario renamed."); render(); }
+  },
+  "duplicate-scenario": ({ id }) => {
+    const scenarios = read("scenarios").items;
+    const scenario = scenarios.find((item) => item.id === id);
+    if (!scenario) return;
+    const copy = duplicateScenario(scenario);
+    if (write("scenarios", [copy, ...scenarios])) { notify("Duplicated with its comparison. Validation progress starts fresh."); go(`#scenarios/${copy.id}`); }
+  },
+  async "delete-scenario"({ id }) {
+    const scenario = read("scenarios").items.find((item) => item.id === id);
+    if (!scenario || !await askUser({ title: `Delete “${scenario.name}”?`, message: "This removes its profile, comparison, and validation notes from this browser. It cannot be undone.", confirmLabel: "Delete scenario", danger: true })) return;
+    if (!write("scenarios", read("scenarios").items.filter((item) => item.id !== id))) return;
+    delete state.pending[id];
+    if (state.form.editingId === id) state.form.editingId = null;
+    if (state.draft?.editingId === id) { state.draft.editingId = null; saveSession(); }
+    notify("Scenario deleted.");
+    go("#scenarios");
+  },
+
+  async "delete-material"({ id }) {
+    const material = read("materials").items.find((item) => item.id === id);
+    const linked = read("sources").items.filter((source) => source.materialId === id).length;
+    if (!material || !await askUser({ title: `Delete “${material.name}”?`, message: `This removes the record${linked ? ` and its ${linked} source citation${linked === 1 ? "" : "s"}` : ""}. Scenarios saved with it keep their own copy. It cannot be undone.`, confirmLabel: "Delete material", danger: true })) return;
+    if (!write("materials", read("materials").items.filter((item) => item.id !== id))) return;
+    if (linked) write("sources", read("sources").items.filter((source) => source.materialId !== id));
+    state.libraryPicks = state.libraryPicks.filter((item) => item !== id);
+    state.looseIds = state.looseIds.filter((item) => item !== id);
+    saveSession();
+    notify("Material deleted.");
+    go("#materials");
+  },
+  async "delete-source"({ id }) {
+    const source = read("sources").items.find((item) => item.id === id);
+    if (!source || !await askUser({ title: "Remove this source?", message: `“${source.title}” will be removed from this browser. It cannot be undone.`, confirmLabel: "Remove source", danger: true })) return;
+    if (write("sources", read("sources").items.filter((item) => item.id !== id))) { notify("Source removed."); render(); }
+  },
+
+  "download-unreadable": ({ name }) => {
+    const { key, normalize } = COLLECTIONS[name];
+    try { downloadText(exportUnreadable(local, key, normalize), `shelfwise-unreadable-${name}.json`, "application/json"); } catch (error) { notify(`Could not download: ${error.message}`, "error"); }
+  },
+  async "discard-unreadable"({ name }) {
+    const { key, normalize, label } = COLLECTIONS[name];
+    if (!await askUser({ title: "Remove unreadable data?", message: `This permanently removes the damaged ${label}. Readable records are kept. Download a copy first if you may need it.`, confirmLabel: "Remove data", danger: true })) return;
+    const result = discardUnreadable(local, key, normalize);
+    notify(result.ok ? "Unreadable data removed." : `Could not remove it: ${result.error}`, result.ok ? "info" : "error");
+    render();
+  },
+};
+
+function selectPlan(work, materialId) {
+  if (!work.scenario) { state.draft.planMaterialId = materialId; saveSession(); return true; }
+  return Boolean(updateScenario(work.key, (scenario) => withPlan(scenario, selectPlanMaterial(scenario.plan, materialId), materialId, work.catalog)));
 }
 
-document.addEventListener("click", handleClick);
+const CHANGES = {
+  "compare-source": (key) => {
+    // Library picks follow the user into the scenario they choose, as an unsaved change.
+    if (state.route.parts[0] === "materials" && key !== "materials" && state.looseIds.length >= MIN_COMPARED) {
+      if (key === "draft") state.draft.compareIds = [...state.looseIds];
+      else state.pending[key] = [...state.looseIds];
+      saveSession();
+      notify("Your selected materials were carried over. Save to keep them.");
+    }
+    go(`#compare/${key}`);
+  },
+  "planner-source": (key) => go(`#planner/${key}`),
+  "planner-material": (id) => { if (id && selectPlan(context().work, id)) render(); },
+};
+
+/* ---------- Forms and events ---------- */
+
+function formValues(form) {
+  const data = new FormData(form);
+  const values = Object.fromEntries(data.entries());
+  // Only checkbox groups are lists; the library filter also has a single-choice "scope" select.
+  for (const { name } of form.querySelectorAll('input[type="checkbox"]')) values[name] = data.getAll(name);
+  return values;
+}
+
+function showErrors(target, errors) {
+  target.errors = errors;
+  render();
+  const first = app.querySelector('[aria-invalid="true"]');
+  first?.focus();
+  notify("Some fields need attention.", "error");
+}
+
+const FORMS = {
+  "profile-form"(form) {
+    const values = formValues(form);
+    state.form.values = values;
+    const { valid, errors } = validateProfile(values);
+    if (!valid) return showErrors(state.form, errors);
+    state.form.errors = {};
+    go("#recommend/review");
+  },
+  "material-form"(form) {
+    const values = formValues(form);
+    state.materialForm.values = values;
+    const { valid, errors, record } = validateMaterial(values);
+    if (!valid) return showErrors(state.materialForm, errors);
+    const items = read("materials").items;
+    const existing = items.find((item) => item.id === form.dataset.id);
+    const now = new Date().toISOString();
+    const material = normalizeMaterial({ ...record, id: existing?.id ?? createId("user"), createdAt: existing?.createdAt ?? now, updatedAt: now });
+    if (!write("materials", existing ? items.map((item) => (item.id === existing.id ? material : item)) : [...items, material])) return;
+    notify(existing ? "Material updated." : "Material added as user-entered and unverified.");
+    go(`#materials/${material.id}`);
+  },
+  "source-form"(form) {
+    const values = formValues(form);
+    state.sourceForm.values = values;
+    const { valid, errors, source } = validateSource(values);
+    if (!valid) return showErrors(state.sourceForm, errors);
+    const items = read("sources").items;
+    const existing = items.find((item) => item.id === form.dataset.id);
+    const now = new Date().toISOString();
+    const record = normalizeSource({ ...source, id: existing?.id ?? createId("src"), createdAt: existing?.createdAt ?? now, updatedAt: now });
+    if (!write("sources", existing ? items.map((item) => (item.id === existing.id ? record : item)) : [record, ...items])) return;
+    notify("Source saved as cited, not reviewed.");
+    go("#evidence");
+  },
+};
+
+const FORM_STATE = { "profile-form": "form", "material-form": "materialForm", "source-form": "sourceForm" };
+
+function applyFilter(form) {
+  const page = form.dataset.filter;
+  Object.assign(state.filters[page], formValues(form));
+  $("#list-region").innerHTML = REGIONS[page](context());
+}
+
+document.addEventListener("click", (event) => {
+  if (event.target.closest(".skip-link")) {
+    event.preventDefault();
+    $("#main-content").focus();
+    return;
+  }
+  if (event.target.closest("#menu-toggle")) return setMenu(!document.body.classList.contains("menu-open"));
+  if (event.target.closest("#menu-shade")) return setMenu(false);
+  // Clicking the page you are already on does not change the hash, so the menu must be closed here.
+  if (event.target.closest(".nav-link")) setMenu(false);
+  const control = event.target.closest("[data-action]");
+  if (control) ACTIONS[control.dataset.action]?.({ ...control.dataset });
+});
+
 document.addEventListener("submit", (event) => {
-  if (event.target.matches("#profile-form")) {
-    event.preventDefault();
-    submitProfile(event.target);
+  if (event.target.dataset.filter) { event.preventDefault(); applyFilter(event.target); return; }
+  const handler = FORMS[event.target.id];
+  if (handler) { event.preventDefault(); handler(event.target); }
+});
+
+let noteTimer;
+document.addEventListener("input", (event) => {
+  const { target } = event;
+  const form = target.closest("form");
+  if (form?.dataset.filter) return applyFilter(form);
+  if (FORM_STATE[form?.id]) state[FORM_STATE[form.id]].values = formValues(form);
+  if (target.dataset.planNote) {
+    const saved = planItem(target.dataset.planNote, { note: target.value });
+    target.nextElementSibling.textContent = target.value;
+    if (saved) {
+      window.clearTimeout(noteTimer);
+      noteTimer = window.setTimeout(() => notify("Note saved."), 900);
+    }
   }
 });
+
 document.addEventListener("change", (event) => {
-  if (event.target.matches('input[name="compare-material"]')) {
-    selectedMaterialIds = [...document.querySelectorAll('input[name="compare-material"]:checked')].map((input) => input.value);
-    if (!compareOpen) return;
-    const scrollY = window.scrollY;
+  const { target } = event;
+  if (target.dataset.change) return CHANGES[target.dataset.change](target.value);
+  if (target.dataset.planStatus) {
+    if (planItem(target.dataset.planStatus, { status: target.value })) notify("Status saved. This is your own record, not verification.");
     render();
-    window.scrollTo({ top: scrollY });
+    return;
   }
-  if (event.target.matches('select[name="category"]')) {
-    const data = new FormData(document.querySelector("#profile-form"));
-    const next = Object.fromEntries(data.entries());
-    next.category = event.target.value;
-    next.priorities = data.getAll("priorities");
-    currentProfile = next;
-    render();
-    document.querySelector('select[name="category"]')?.focus();
+  if (["compare-material", "lab-pick"].includes(target.name)) {
+    const ctx = context();
+    const work = target.name === "lab-pick" ? ctx.work : ctx.draftWork;
+    setCompared(work, target.checked ? [...work.compareIds, target.value].slice(0, MAX_COMPARED) : work.compareIds.filter((id) => id !== target.value));
+    return;
+  }
+  if (target.name === "library-pick") {
+    state.libraryPicks = target.checked ? [...state.libraryPicks, target.value].slice(0, MAX_COMPARED) : state.libraryPicks.filter((id) => id !== target.value);
+    saveSession();
+    const ctx = context();
+    $("#library-bar").innerHTML = libraryBar(ctx);
+    $("#list-region").innerHTML = materialsRegion(ctx);
+    document.getElementById(target.id)?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.id === "f-category") render(); // Adds or removes the respiration field.
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && document.body.classList.contains("menu-open")) {
+    setMenu(false);
+    $("#menu-toggle").focus();
   }
 });
-window.addEventListener("hashchange", () => setView(location.hash.slice(1)));
-window.addEventListener("popstate", () => setView(location.hash.slice(1)));
-setView(location.hash.slice(1) || "dashboard");
+
+window.addEventListener("hashchange", () => onRoute());
+// Another tab saved something: refresh, unless the user is typing here.
+window.addEventListener("storage", () => { if (!document.activeElement?.closest("#app form, #app textarea")) render(); });
+
+restoreSession();
+onRoute(true);
